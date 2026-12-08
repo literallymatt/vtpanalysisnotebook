@@ -1,0 +1,7 @@
+# data and outputs: keep customer data and rendered reports out of the repo
+*.parquet
+*.csv
+*.html
+__marimo__/
+__pycache__/
+.venv/

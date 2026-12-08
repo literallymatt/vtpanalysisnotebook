@@ -1,0 +1,5 @@
+marimo>=0.26
+polars>=1.39
+plotly>=6
+# optional: use the operating system's certificate store (corporate proxies)
+truststore
