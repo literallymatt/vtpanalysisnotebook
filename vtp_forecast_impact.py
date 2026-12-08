@@ -81,9 +81,10 @@ def _(date, pathlib):
     CLOCK_CHANGE = date(2026, 10, 25)  # BST -> GMT
     TIMELINE_START = date(2026, 7, 1)  # first day shown on the timeline charts
 
-    # The forecast has "adapted" on the first day that its dip in the turn-down half-hours reaches
-    # CATCHUP_THRESHOLD of the actual dip, and stays there for CATCHUP_RUN_DAYS days in a row.
-    CATCHUP_THRESHOLD = 0.8
+    # The forecast has "adapted" once its daily absolute error is back to normal: the first day
+    # (after VTP_START, and again after CLOCK_CHANGE) that starts CATCHUP_RUN_DAYS days in a row at or
+    # below the RECOVERY_QUANTILE of the daily absolute error in the clean baseline weeks.
+    RECOVERY_QUANTILE = 0.95
     CATCHUP_RUN_DAYS = 3
     # If the MPANs' detected dates are this close, both MPANs use the later date.
     SHARE_PHASES_WITHIN_DAYS = 2
@@ -109,13 +110,13 @@ def _(date, pathlib):
         BASELINE_START,
         CATCHUP_OVERRIDES,
         CATCHUP_RUN_DAYS,
-        CATCHUP_THRESHOLD,
         CLOCK_CHANGE,
         FETCH_PRICES,
         PRICE_CACHE,
         PROFILE_WEEKS,
         REBOUND_MIN_UPLIFT,
         REBOUND_WINDOW_HOURS,
+        RECOVERY_QUANTILE,
         SHARE_PHASES_WITHIN_DAYS,
         TIMELINE_START,
         TYPICAL_SLOT_SHARE,
@@ -208,6 +209,19 @@ def _(
         )
         _vtp = _val(headline, _m, _P[2], "vtp_MWh")
         _st = _val(headline, _m, _P[2], "settled_MWh")
+        _warn = []
+        for _p, _n in zip(_P[1:], _PN[1:]):
+            _days = _val(headline, _m, _p, "days")
+            _pv = _val(headline, _m, _p, "vtp_MWh")
+            if _days is None:
+                continue
+            if _days < 3:
+                _warn.append(f"the {_n} phase covers only {_days} day(s)")
+            elif _vtp and _pv is not None and _pv < 0.25 * _vtp:
+                _warn.append(
+                    f"the VTP was barely active in the {_n} phase ({_pv:.2f} MWh/day against "
+                    f"{_vtp:.2f} once adapted)"
+                )
         _tx = [
             f"### MPAN {_m}",
             f"- **Phases:** {_spans}.",
@@ -255,6 +269,17 @@ def _(
                 + "."
             )
         _blocks.append(mo.md("\n".join(_tx)))
+        if _warn:
+            _blocks.append(
+                mo.callout(
+                    mo.md(
+                        f"**Check the phase dates for {_m}:** " + "; ".join(_warn) + ". "
+                        "Look at the catch-up chart and table in section 3 and, if needed, set the "
+                        "dates in `CATCHUP_OVERRIDES` in the configuration cell."
+                    ),
+                    kind="warn",
+                )
+            )
 
     mo.vstack(
         [
@@ -480,9 +505,11 @@ def _(
 @app.cell(hide_code=True)
 def _(
     CATCHUP_RUN_DAYS,
-    CATCHUP_THRESHOLD,
     COLORS,
+    RECOVERY_QUANTILE,
+    VTP_START,
     catchup,
+    daily_error,
     daily_learning,
     go,
     make_subplots,
@@ -491,14 +518,37 @@ def _(
     pl,
     show_table,
     style,
+    timedelta,
 ):
     _titles = []
     for _m in mpans:
-        _titles += [f"{_m}: dip in turn-down half-hours (MWh/day)", f"{_m}: share of the dip forecast"]
+        _titles += [
+            f"{_m}: daily absolute forecast error (MWh/day)",
+            f"{_m}: dip in turn-down half-hours (MWh/day)",
+        ]
     _fig = make_subplots(
         rows=2 * len(mpans), cols=1, shared_xaxes=True, vertical_spacing=0.06, subplot_titles=_titles
     )
+    _from = VTP_START - timedelta(days=14)
     for _i, _m in enumerate(mpans):
+        _e = daily_error.filter(
+            (pl.col("mpan") == _m) & (pl.col("settlementdate") >= _from)
+        ).sort("settlementdate")
+        _fig.add_trace(
+            go.Scatter(
+                x=_e["settlementdate"], y=_e["abs_err_MWh"], name="Absolute forecast error",
+                legendgroup="err", showlegend=_i == 0, line=dict(color=COLORS["fc_err"], width=2),
+                hovertemplate="%{y:.2f} MWh",
+            ),
+            row=2 * _i + 1, col=1,
+        )
+        if _e.height and _e["threshold_MWh"][0] is not None:
+            _fig.add_hline(
+                y=_e["threshold_MWh"][0], line=dict(color=COLORS["ink2"], dash="dot", width=1),
+                annotation_text="normal (baseline)", annotation_position="bottom right",
+                annotation_font=dict(size=11, color=COLORS["ink2"]),
+                row=2 * _i + 1, col=1,
+            )
         _d = daily_learning.filter(pl.col("mpan") == _m).sort("settlementdate")
         for _col, _name, _color in [
             ("actual_dip_MWh", "Actual dip (VTP delivered volume)", COLORS["settled"]),
@@ -510,20 +560,8 @@ def _(
                     showlegend=_i == 0, line=dict(color=_color, width=2),
                     hovertemplate="%{y:.2f} MWh",
                 ),
-                row=2 * _i + 1, col=1,
+                row=2 * _i + 2, col=1,
             )
-        _fig.add_trace(
-            go.Scatter(
-                x=_d["settlementdate"], y=_d["ratio"], name="Forecast dip ÷ actual dip",
-                legendgroup="ratio", showlegend=_i == 0,
-                line=dict(color=COLORS["fc_err"], width=2), hovertemplate="%{y:.0%}",
-            ),
-            row=2 * _i + 2, col=1,
-        )
-        _fig.add_hline(
-            y=CATCHUP_THRESHOLD, line=dict(color=COLORS["ink2"], dash="dot", width=1),
-            row=2 * _i + 2, col=1,
-        )
         _cu = catchup.filter(pl.col("mpan") == _m).row(0, named=True)
         for _key in ("adapted_used", "readapted_used"):
             if _cu[_key] is not None:
@@ -532,26 +570,26 @@ def _(
                         x=_cu[_key].isoformat(), line=dict(color=COLORS["ink2"], dash="dash", width=1),
                         row=_r, col=1,
                     )
-        _fig.update_yaxes(tickformat=".0%", row=2 * _i + 2, col=1)
-    style(_fig, "How quickly the forecast learned the turn-down", 240 * 2 * len(mpans) + 120)
+    style(_fig, "When the forecast caught up", 240 * 2 * len(mpans) + 120)
 
     mo.vstack(
         [
             mo.md(
                 f"""
-    ## 3. How the forecast learns the dip
+    ## 3. When the forecast caught up
 
-    For each day, over the half-hours the VTP actually turned down:
+    The top chart for each MPAN is the **daily absolute forecast error**: the sum over the day of
+    |forecast − metered| in every half-hour. It is the daily version of the error spikes on a
+    half-hourly chart. The dotted line is **normal**: the {RECOVERY_QUANTILE:.0%} percentile of the
+    same measure in the clean weeks before the VTP started.
 
-    - **Actual dip** = the VTP's delivered volume (how far metered consumption fell below what we
-      are settled on).
-    - **Forecast dip** = settled volume − forecast (how far our forecast had already dropped).
+    The forecast has **adapted** (dashed lines) on the first day the error is back at or below
+    normal for {CATCHUP_RUN_DAYS} days in a row. That is looked for once from 21 September and
+    again from the clock change.
 
-    Their ratio goes from about 0% (the forecast still expects normal load) to about 100%
-    (the forecast has fully learned the dip). The **adapted** date is the first day the ratio
-    reaches {CATCHUP_THRESHOLD:.0%} and stays there for {CATCHUP_RUN_DAYS} days in a row
-    (dashed lines). After the clock change, the ratio drops because the turn-down has moved to
-    half-hours the forecast hasn't learned.
+    The lower chart shows why the error falls. It compares the **actual dip** in the turn-down
+    half-hours (the VTP's delivered volume) with the **dip in our forecast** (settled volume −
+    forecast). The two meet once the forecast has learned the new pattern.
     """
             ),
             _fig,
@@ -658,7 +696,7 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(ANALYSIS_PHASES, GROUP_COLORS, breakdown, go, make_subplots, mo, mpans, pl, style):
+def _(ANALYSIS_PHASES, GROUP_COLORS, breakdown, go, headline, make_subplots, mo, mpans, pl, style):
     _short = {
         "Baseline": "Baseline",
         "VTP – forecast learning": "VTP:<br>learning",
@@ -675,12 +713,17 @@ def _(ANALYSIS_PHASES, GROUP_COLORS, breakdown, go, make_subplots, mo, mpans, pl
     )
     for _i, _m in enumerate(mpans, start=1):
         _b = breakdown.filter(pl.col("mpan") == _m)
+        _nd = {
+            str(r["phase"]): r["days"]
+            for r in headline.filter(pl.col("mpan") == _m).iter_rows(named=True)
+        }
+        _x = [f"{_short[p]}<br><span style=\"font-size:11px\">{_nd.get(p, 0)} days</span>" for p in ANALYSIS_PHASES]
         for _j, _meas in enumerate(["fc_err_MWh", "settled_MWh"], start=1):
-            for _g in ["Turn-down", "Rebound", "Other"]:
+            for _g in GROUP_COLORS:
                 _s = {r["phase"]: r[_meas] for r in _b.filter(pl.col("group") == _g).iter_rows(named=True)}
                 _fig.add_trace(
                     go.Bar(
-                        x=[_short[p] for p in ANALYSIS_PHASES],
+                        x=_x,
                         y=[_s.get(p, 0.0) for p in ANALYSIS_PHASES],
                         name=_g, legendgroup=_g, showlegend=(_i == 1 and _j == 1),
                         marker=dict(color=GROUP_COLORS[_g], line=dict(color="#ffffff", width=2)),
@@ -692,7 +735,7 @@ def _(ANALYSIS_PHASES, GROUP_COLORS, breakdown, go, make_subplots, mo, mpans, pl
             _t = {r[0]: r[1] for r in _tot.iter_rows()}
             _fig.add_trace(
                 go.Scatter(
-                    x=[_short[p] for p in ANALYSIS_PHASES],
+                    x=_x,
                     y=[_t.get(p) for p in ANALYSIS_PHASES],
                     mode="markers", name="Net total", legendgroup="tot",
                     showlegend=(_i == 1 and _j == 1),
@@ -712,9 +755,18 @@ def _(ANALYSIS_PHASES, GROUP_COLORS, breakdown, go, make_subplots, mo, mpans, pl
                 """
     ## 5. Where the imbalance comes from
 
-    Each bar splits the average daily net error into **turn-down** half-hours (the VTP was
-    active), **rebound** half-hours (consumption above normal near the turn-down) and **all
-    other** half-hours. The diamond is the net total.
+    Each bar splits the average daily net error into:
+
+    - **turn-down** half-hours, where the VTP was active;
+    - **old turn-down times**, only after the clock change: the half-hours the VTP used before
+      25 October and no longer uses, where the forecast still expects the dip until it re-learns;
+    - **rebound** half-hours, where consumption is above normal near the turn-down;
+    - **all other** half-hours.
+
+    The diamond is the net total, and the number under each phase is how many days it covers.
+    The two measures differ only by the VTP's volume. So if a phase's bars are the same under
+    both, the VTP was barely active on those days, which usually means the phase dates need
+    checking (section 3).
 
     Once the forecast has adapted, the settled imbalance in the turn-down half-hours is about the
     VTP's volume, and it is short. The rebound is the same under both measures, because no VTP
@@ -892,11 +944,11 @@ def _(
     ANOMALY_START,
     BASELINE_START,
     CATCHUP_RUN_DAYS,
-    CATCHUP_THRESHOLD,
     CLOCK_CHANGE,
     PROFILE_WEEKS,
     REBOUND_MIN_UPLIFT,
     REBOUND_WINDOW_HOURS,
+    RECOVERY_QUANTILE,
     TYPICAL_SLOT_SHARE,
     VTP_START,
     mo,
@@ -914,11 +966,14 @@ def _(
       days with early-summer VTP activity. *Excluded:* {ANOMALY_START:%d %b}–{ANOMALY_END:%d %b}
       (site anomaly and flat forecast). *Learning:* {VTP_START:%d %b} until the forecast adapts.
       *Adapted:* until {CLOCK_CHANGE:%d %b}. *Re-learning / re-adapted:* after the clock change. The
-      forecast has adapted on the first day its dip over the turn-down half-hours reaches
-      {CATCHUP_THRESHOLD:.0%} of the actual dip for {CATCHUP_RUN_DAYS} days running.
+      forecast has adapted on the first day its daily absolute error (all half-hours) is back at or
+      below the {RECOVERY_QUANTILE:.0%} percentile of the clean baseline weeks, and stays there for
+      {CATCHUP_RUN_DAYS} days running.
     - **Turn-down times:** times of day where the VTP was active on at least
       {TYPICAL_SLOT_SHARE:.0%} of days, worked out separately before and after the clock change,
       in local time and in UTC.
+    - **Old turn-down times:** after the clock change, the half-hours that were regular turn-down
+      times before it but are not any more.
     - **Rebound:** half-hours without VTP activity, within {REBOUND_WINDOW_HOURS} h of a turn-down
       time, where average consumption is at least {REBOUND_MIN_UPLIFT:.0%} above the pre-VTP
       profile. That profile is the average for the same weekday and time over the {PROFILE_WEEKS}
@@ -955,7 +1010,12 @@ def _(mo, pl):
         "grid": "#e7e7e7",
         "baseline": "#9c9c9c",
     }
-    GROUP_COLORS = {"Turn-down": "#00b894", "Rebound": "#6a4ce2", "Other": "#c4c4c4"}
+    GROUP_COLORS = {
+        "Turn-down": "#00b894",
+        "Old turn-down times": "#f2a600",
+        "Rebound": "#6a4ce2",
+        "Other": "#c4c4c4",
+    }
     TURN_FILL = "rgba(0,184,148,0.16)"
     REBOUND_FILL = "rgba(106,76,226,0.12)"
 
@@ -1241,16 +1301,29 @@ def _(
     _rb = rebound_slots.filter(pl.col("is_rebound")).select(
         "mpan", "regime", "slot_local", _rb=pl.lit(True)
     )
+    # times the VTP used before the clock change but no longer uses after it: the forecast still
+    # expects the dip there until it re-learns
+    _old = (
+        _typ.filter(pl.col("regime") == "Before clock change")
+        .join(
+            _typ.filter(pl.col("regime") == "After clock change"),
+            on=["mpan", "td_slot"], how="anti",
+        )
+        .select("mpan", slot_local="td_slot", regime=pl.lit("After clock change"), _old=pl.lit(True))
+    )
     hh_g = (
         _hb.join(_rb, on=["mpan", "regime", "slot_local"], how="left")
+        .join(_old, on=["mpan", "regime", "slot_local"], how="left")
         .with_columns(
             group=pl.when(pl.col("vtp_kWh") > 0)
             .then(pl.lit("Turn-down"))
+            .when(pl.col("_old"))
+            .then(pl.lit("Old turn-down times"))
             .when(pl.col("_rb"))
             .then(pl.lit("Rebound"))
             .otherwise(pl.lit("Other"))
         )
-        .drop("_rb")
+        .drop("_rb", "_old")
     )
 
     _win = {
@@ -1280,10 +1353,12 @@ def _(
 
 @app.cell
 def _(
+    ANOMALY_START,
     CATCHUP_OVERRIDES,
     CATCHUP_RUN_DAYS,
-    CATCHUP_THRESHOLD,
     CLOCK_CHANGE,
+    PROFILE_WEEKS,
+    RECOVERY_QUANTILE,
     SHARE_PHASES_WITHIN_DAYS,
     VTP_START,
     date,
@@ -1292,7 +1367,32 @@ def _(
     pl,
     timedelta,
 ):
-    # ── How far the forecast has learned the dip, and the catch-up dates ──────────
+    # ── When the forecast error returned to normal: the catch-up dates ─────────────
+    # Daily absolute forecast error, all half-hours (what you see as spikes on a half-hourly chart).
+    daily_error = (
+        hh_g.group_by("mpan", "settlementdate")
+        .agg(
+            abs_err_MWh=pl.col("fc_err").abs().sum() / 1000,
+            _vtp=(pl.col("vtp_kWh") > 0).any(),
+        )
+        .sort("mpan", "settlementdate")
+    )
+    # "Normal" = the clean weeks just before the anomaly (no VTP activity), per MPAN.
+    _base_start = ANOMALY_START - timedelta(weeks=PROFILE_WEEKS)
+    error_threshold = (
+        daily_error.filter(
+            pl.col("settlementdate").is_between(_base_start, ANOMALY_START, closed="left")
+            & ~pl.col("_vtp")
+        )
+        .group_by("mpan")
+        .agg(
+            baseline_median_MWh=pl.col("abs_err_MWh").median(),
+            threshold_MWh=pl.col("abs_err_MWh").quantile(RECOVERY_QUANTILE),
+        )
+    )
+    daily_error = daily_error.drop("_vtp").join(error_threshold, on="mpan", how="left")
+
+    # Supporting view: the actual dip in the turn-down half-hours against the dip in our forecast.
     daily_learning = (
         hh_g.filter((pl.col("settlementdate") >= VTP_START) & (pl.col("vtp_kWh") > 0))
         .group_by("mpan", "settlementdate")
@@ -1300,20 +1400,16 @@ def _(
             actual_dip_MWh=pl.col("vtp_kWh").sum() / 1000,
             fc_dip_MWh=(pl.col("counterfactual") - pl.col("fc_kWh")).sum() / 1000,
         )
-        .with_columns(
-            ratio=pl.when(pl.col("actual_dip_MWh") > 0.01).then(
-                pl.col("fc_dip_MWh") / pl.col("actual_dip_MWh")
-            )
-        )
         .sort("mpan", "settlementdate")
     )
 
     def _first_run(rows, start, end):
+        """First day of the first run of CATCHUP_RUN_DAYS consecutive days back at normal error."""
         _run, _run_start, _prev = 0, None, None
-        for _d, _r in rows:
+        for _d, _ok in rows:
             if not (start <= _d < end):
                 continue
-            if _r is not None and _r >= CATCHUP_THRESHOLD:
+            if _ok:
                 if _run > 0 and _d == _prev + timedelta(days=1):
                     _run += 1
                 else:
@@ -1327,7 +1423,11 @@ def _(
 
     _found = {}
     for _m in mpans:
-        _rows = daily_learning.filter(pl.col("mpan") == _m).select("settlementdate", "ratio").rows()
+        _rows = (
+            daily_error.filter(pl.col("mpan") == _m)
+            .select("settlementdate", pl.col("abs_err_MWh") <= pl.col("threshold_MWh"))
+            .rows()
+        )
         _found[_m] = {
             "adapted": _first_run(_rows, VTP_START, CLOCK_CHANGE),
             "readapted": _first_run(_rows, CLOCK_CHANGE, date(9999, 12, 31)),
@@ -1365,7 +1465,7 @@ def _(
             "readapted_detected": pl.Date, "readapted_used": pl.Date, "source": pl.String,
         },
     )
-    return catchup, daily_learning
+    return catchup, daily_error, daily_learning, error_threshold
 
 
 @app.cell
